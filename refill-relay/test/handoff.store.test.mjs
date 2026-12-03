@@ -9,6 +9,7 @@ import {
   STATUS_LABELS,
   EVENT_TYPES,
   initDatabase,
+  initSchema,
   seedSyntheticFixtures,
   handoffRenewal,
 } from '../store.mjs';
@@ -239,6 +240,148 @@ const HOLDER_SOURCE = `
     }
   });
 `;
+
+const WAL_READER_SOURCE = `
+  import { parentPort, workerData } from 'node:worker_threads';
+  import { DatabaseSync } from 'node:sqlite';
+  const db = new DatabaseSync(workerData.dbPath);
+  const release = new Int32Array(workerData.release);
+  const acknowledged = new Int32Array(workerData.acknowledged);
+  db.exec('BEGIN');
+  db.prepare('SELECT * FROM wal_probe').all();
+  parentPort.postMessage({ type: 'reading' });
+  Atomics.wait(release, 0, 0);
+  db.exec('ROLLBACK');
+  db.close();
+  Atomics.store(acknowledged, 0, 1);
+  Atomics.notify(acknowledged, 0);
+  parentPort.postMessage({ type: 'released' });
+`;
+
+function createWalContentionDatabase() {
+  const dir = mkdtempSync(join(tmpdir(), 'refill-relay-wal-init-'));
+  const dbPath = join(dir, 'wal-init.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec('CREATE TABLE wal_probe (value TEXT)');
+  db.close();
+  return { dir, dbPath };
+}
+
+async function startWalReader(dbPath) {
+  const release = new SharedArrayBuffer(4);
+  const acknowledged = new SharedArrayBuffer(4);
+  const worker = new Worker(WAL_READER_SOURCE, { eval: true, workerData: { dbPath, release, acknowledged } });
+  await new Promise((resolve, reject) => {
+    worker.once('message', (message) => message.type === 'reading' ? resolve() : reject(new Error('unexpected WAL reader message')));
+    worker.once('error', reject);
+  });
+  return { worker, release, acknowledged };
+}
+
+function instrumentWalPragma({ releaseOnBusy = false, release, acknowledged } = {}) {
+  let attempts = 0;
+  let busyErrors = 0;
+  let acknowledgementTimedOut = false;
+  return {
+    attempts: () => attempts,
+    busyErrors: () => busyErrors,
+    acknowledgementTimedOut: () => acknowledgementTimedOut,
+    wrap(db) {
+      return new Proxy(db, {
+        get(target, property) {
+          if (property === 'prepare') {
+            return (sql) => {
+              const statement = target.prepare(sql);
+              if (!/^\s*PRAGMA\s+journal_mode\s*=\s*WAL\s*$/i.test(sql)) return statement;
+              return {
+                get(...getArgs) {
+                  attempts += 1;
+                  try { return statement.get(...getArgs); }
+                  catch (error) {
+                    if (/database is (?:locked|busy)|SQLITE_(?:BUSY|LOCKED)/i.test(String(error.message))) {
+                      busyErrors += 1;
+                      if (releaseOnBusy) {
+                        const releaseCell = new Int32Array(release);
+                        const acknowledgementCell = new Int32Array(acknowledged);
+                        Atomics.store(releaseCell, 0, 1);
+                        Atomics.notify(releaseCell, 0);
+                        const deadline = Date.now() + 5000;
+                        while (Atomics.load(acknowledgementCell, 0) === 0 && Date.now() < deadline) {
+                          Atomics.wait(acknowledgementCell, 0, 0, Math.max(1, deadline - Date.now()));
+                        }
+                        if (Atomics.load(acknowledgementCell, 0) !== 1) {
+                          acknowledgementTimedOut = true;
+                        }
+                      }
+                    }
+                    throw error;
+                  }
+                },
+              };
+            };
+          }
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    },
+    restore() {},
+  };
+}
+
+test('initSchema: independent WAL-mode contention recovers within its bounded retry budget', async () => {
+  const { dir, dbPath } = createWalContentionDatabase();
+  const { worker, release, acknowledged } = await startWalReader(dbPath);
+  const probe = instrumentWalPragma({ releaseOnBusy: true, release, acknowledged });
+  try {
+    const db = new DatabaseSync(dbPath);
+    try {
+      initSchema(probe.wrap(db));
+      assert.equal(probe.busyErrors(), 1, 'first WAL pragma attempt sees independent reader contention');
+      assert.equal(probe.acknowledgementTimedOut(), false, 'reader acknowledged successful ROLLBACK and close before the original busy error propagated');
+      assert.equal(Atomics.load(new Int32Array(acknowledged), 0), 1, 'independent reader published its close acknowledgement');
+      assert.equal(probe.attempts(), 2, 'initialization succeeds on the first retry after release');
+      assert.equal(String(db.prepare('PRAGMA journal_mode').get().journal_mode).toLowerCase(), 'wal');
+      assert.equal(Number(db.prepare('PRAGMA foreign_keys').get().foreign_keys), 1,
+        'existing foreign-key verification remains enabled');
+      assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'renewals'").get(),
+        'schema initialization completes only after WAL is established');
+    } finally { db.close(); }
+  } finally {
+    probe.restore();
+    Atomics.store(new Int32Array(release), 0, 1);
+    Atomics.notify(new Int32Array(release), 0);
+    await worker.terminate();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('initSchema: independent sustained WAL-mode contention exhausts exactly ten attempts and fails closed', async () => {
+  const { dir, dbPath } = createWalContentionDatabase();
+  const { worker, release } = await startWalReader(dbPath);
+  const probe = instrumentWalPragma();
+  try {
+    const db = new DatabaseSync(dbPath);
+    const started = performance.now();
+    try {
+      assert.throws(() => initSchema(probe.wrap(db)), /database is locked|SQLITE_BUSY|SQLITE_LOCKED/i);
+      const elapsedMs = performance.now() - started;
+      assert.equal(probe.busyErrors(), 10, 'each bounded attempt observes independent-connection contention');
+      assert.equal(probe.attempts(), 10, 'WAL initialization never exceeds ten attempts');
+      assert.ok(elapsedMs >= 40, `measured fixed retry delays (${elapsedMs.toFixed(3)} ms)`);
+      assert.equal(String(db.prepare('PRAGMA journal_mode').get().journal_mode).toLowerCase(), 'delete',
+        'failed initialization does not claim or establish WAL');
+      assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'renewals'").get(), undefined,
+        'schema statements are not attempted after WAL contention exhaustion');
+    } finally { db.close(); }
+  } finally {
+    probe.restore();
+    Atomics.store(new Int32Array(release), 0, 1);
+    Atomics.notify(new Int32Array(release), 0);
+    await worker.terminate();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('handoff: independent SQLite writer contention is observed at a reproducible barrier then retries to commit', async () => {
   const { dir, dbPath } = freshDb();

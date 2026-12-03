@@ -26,6 +26,18 @@ export const EVENT_TYPES = Object.freeze({
 
 export const SCHEMA_VERSION = 1;
 
+const WAL_INIT_MAX_ATTEMPTS = 10;
+const WAL_INIT_RETRY_DELAY_MS = 5;
+const walInitSleepCell = new Int32Array(new SharedArrayBuffer(4));
+const walInitSleepSync = (ms) => { Atomics.wait(walInitSleepCell, 0, 0, ms); };
+
+function isSqliteBusyOrLocked(err) {
+  const message = String(err?.message ?? '');
+  const primaryCode = Number(err?.errcode) & 0xff;
+  return /database (?:table )?is (?:locked|busy)|SQLITE_(?:BUSY|LOCKED)/i.test(message)
+    || primaryCode === 5 || primaryCode === 6;
+}
+
 const NON_FINAL_STATUSES = [
   STATUS_LABELS.SENT_TO_PHARMACY,
   STATUS_LABELS.AWAITING_PRESCRIBER,
@@ -199,8 +211,20 @@ function pragmaValue(row, key) {
  * established, initialization throws instead of silently continuing.
  */
 export function initSchema(db) {
-  // Required durability boundary: WAL.
-  db.prepare('PRAGMA journal_mode = WAL').get();
+  // Required durability boundary: WAL. Journal-mode changes can contend with
+  // independent SQLite connections before the application transaction exists,
+  // so retry only this pragma's busy/locked failures within a fixed budget.
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      db.prepare('PRAGMA journal_mode = WAL').get();
+      break;
+    } catch (err) {
+      if (!isSqliteBusyOrLocked(err) || attempt >= WAL_INIT_MAX_ATTEMPTS) {
+        throw err;
+      }
+      walInitSleepSync(WAL_INIT_RETRY_DELAY_MS);
+    }
+  }
   const journalMode = String(
     pragmaValue(db.prepare('PRAGMA journal_mode').get(), 'journal_mode')
   ).toLowerCase();
