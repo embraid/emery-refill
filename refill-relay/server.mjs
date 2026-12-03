@@ -10,6 +10,7 @@ import {
   caseRefFor,
   listPatientPrescriptions,
   askPatientForRenewal,
+  handoffRenewal,
 } from './store.mjs';
 import {
   renderSignInPage,
@@ -472,6 +473,106 @@ export function createAppHandler(dbPath, options = {}) {
           ok: true,
           role: 'patient',
           prescriptions: result.prescriptions,
+        });
+      }
+
+      if (method === 'POST' && route === '/handoff') {
+        const html = wantsHtml(req.headers.accept);
+        const identity = resolveSession(readSessionToken(req.headers.cookie));
+        if (!identity) {
+          if (html) {
+            return sendHtml(res, 401, renderSignInPage({
+              error: DENIAL_BODIES['no-session'].message,
+              returnTo: '/cases',
+            }));
+          }
+          return sendJson(res, 401, { ...DENIAL_BODIES['no-session'] });
+        }
+        if (identity.role !== 'pharmacy') {
+          if (html) {
+            return sendHtml(res, 403, renderAccessDeniedPage({
+              reason: 'not-authorized',
+              message: DENIAL_BODIES['not-authorized'].message,
+            }));
+          }
+          return sendJson(res, 403, { ...DENIAL_BODIES['not-authorized'] });
+        }
+
+        const contentType = String(req.headers['content-type'] ?? '');
+        const isForm = contentType.includes('application/x-www-form-urlencoded');
+        const fields = isForm ? await readFormBody(req) : await readJsonBody(req);
+        const caseRef = fields.case === undefined || fields.case === null ? '' : String(fields.case);
+        const version = fields.version;
+        // The form carries only the fixed-length opaque reference, never a
+        // record id. Invalid values get the same fixed object denial.
+        if (!/^[0-9a-f]{32}$/.test(caseRef)) {
+          return html
+            ? sendHtml(res, 403, renderAccessDeniedPage({
+              reason: 'not-authorized',
+              message: DENIAL_BODIES['not-authorized'].message,
+            }))
+            : sendJson(res, 403, { ...DENIAL_BODIES['not-authorized'] });
+        }
+        const renewalId = resolveCaseRef(dbPath, caseRef);
+        const result = handoffRenewal(dbPath, identity, renewalId ?? '', version);
+
+        if (!result.ok) {
+          switch (result.code) {
+            case 'stale-renewal':
+              return html
+                ? sendHtml(res, 409, renderNotFoundPage({
+                  message: 'This renewal has changed. Refresh your queue, review its current state, and try again.',
+                }))
+                : sendJson(res, 409, {
+                  ok: false,
+                  error: 'stale-renewal',
+                  recoverable: true,
+                  message: 'This renewal has changed. Refresh your queue, review its current state, and try again.',
+                });
+            case 'ineligible-renewal':
+              return html
+                ? sendHtml(res, 422, renderNotFoundPage({
+                  message: 'This renewal cannot be handed off in its current state. Refresh your queue and review it before trying again.',
+                }))
+                : sendJson(res, 422, {
+                  ok: false,
+                  error: 'ineligible-renewal',
+                  recoverable: true,
+                  message: 'This renewal cannot be handed off in its current state. Refresh your queue and review it before trying again.',
+                });
+            case 'handoff-save-failed':
+              return html
+                ? sendHtml(res, 503, renderNotFoundPage({
+                  message: 'The handoff could not be saved. Nothing was changed; please try again.',
+                }))
+                : sendJson(res, 503, {
+                  ok: false,
+                  error: 'handoff-save-failed',
+                  recoverable: true,
+                  message: 'The handoff could not be saved. Nothing was changed; please try again.',
+                });
+            case 'not-authorized':
+            default:
+              return html
+                ? sendHtml(res, 403, renderAccessDeniedPage({
+                  reason: 'not-authorized',
+                  message: DENIAL_BODIES['not-authorized'].message,
+                }))
+                : sendJson(res, 403, { ...DENIAL_BODIES['not-authorized'] });
+          }
+        }
+
+        if (html) {
+          // Redirect with the exact opaque case reference submitted by the
+          // rendered queue form; the destination rechecks assignment access.
+          return sendHtml(res, 303, '', { Location: `/cases?case=${caseRef}` });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          code: result.code,
+          case_ref: caseRef,
+          renewal: result.renewal,
+          handoff: result.handoff,
         });
       }
 

@@ -897,6 +897,170 @@ test('HTML: the patient prescriptions page passes the role-view heuristics for e
   }
 });
 
+test('HTTP handoff: HTML and JSON preserve opaque reference/version, authorization, replay, visibility, and unchanged clinical data', async () => {
+  const env = makeEnv('handoff-http');
+  let app;
+  try {
+    app = await startServer({ dbPath: env.dbPath, host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${app.port}`;
+    const pharmacy = await formSignIn(base, 'pharmacy.cedar', 'pharmacy-cedar-2026');
+    const prescriber = await formSignIn(base, 'dr.priya.raman', 'prescriber-priya-2026');
+    const unrelatedPharmacy = await formSignIn(base, 'pharmacy.dunmore', 'pharmacy-dunmore-2026');
+    const patient = await formSignIn(base, 'ava.mercer', 'patient-ava-2026');
+
+    const durable = (renewalId, prescriptionId) => ({
+      renewal: env.db.prepare('SELECT * FROM renewals WHERE id = ?').get(renewalId),
+      prescription: env.db.prepare('SELECT * FROM prescriptions WHERE id = ?').get(prescriptionId),
+      events: env.db.prepare('SELECT * FROM renewal_events WHERE renewal_id = ? ORDER BY id').all(renewalId),
+    });
+    const before = durable('ending-b-renewal', 'ending-b-rx');
+    const ineligibleBefore = durable('ending-a-renewal', 'ending-a-rx');
+    const pharmacyQueue = await fetchHtml(`${base}/cases`, { headers: { Cookie: pharmacy.cookieHeader } });
+    const ref = caseRefFor('ending-b-renewal');
+    assert.ok(pharmacyQueue.text.includes(`<input type="hidden" name="case" value="${ref}">`),
+      'native pharmacy form submits the exact opaque case reference');
+    assert.ok(pharmacyQueue.text.includes('<input type="hidden" name="version" value="1">'),
+      'native pharmacy form submits the exact displayed version');
+
+    // Anonymous, wrong-role, unrelated assignment, and an invalid copied
+    // reference all deny without changing durable case, refill, or event data.
+    const denyRequests = [
+      ['anonymous HTML', `${base}/handoff`, { method: 'POST', headers: { ...HTML, 'Content-Type': 'application/x-www-form-urlencoded' }, body: `case=${ref}&version=1` }, 401],
+      ['wrong-role JSON', `${base}/handoff`, { method: 'POST', headers: { Cookie: patient.cookieHeader, 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ case: ref, version: 1 }) }, 403],
+      ['unrelated assignment JSON', `${base}/handoff`, { method: 'POST', headers: { Cookie: unrelatedPharmacy.cookieHeader, 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ case: ref, version: 1 }) }, 403],
+      ['invalid copied reference JSON', `${base}/handoff`, { method: 'POST', headers: { Cookie: pharmacy.cookieHeader, 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ case: 'ending-b-renewal', version: 1 }) }, 403],
+    ];
+    for (const [label, url, options, expectedStatus] of denyRequests) {
+      const res = await fetch(url, options);
+      const body = await res.text();
+      assert.equal(res.status, expectedStatus, `${label}: fixed denial status`);
+      assert.ok(!body.includes('ending-b-renewal') && !body.includes('Boris Laine'), `${label}: no case data disclosure`);
+      assert.deepEqual(durable('ending-b-renewal', 'ending-b-rx'), before,
+        `${label}: denial makes no relevant durable writes`);
+    }
+
+    // An authenticated assigned pharmacist receives recoverable stale and
+    // ineligible outcomes, neither of which changes any durable fields.
+    const stale = await fetch(`${base}/handoff`, {
+      method: 'POST', headers: { Cookie: pharmacy.cookieHeader, 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ case: ref, version: 0 }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).error, 'stale-renewal');
+    assert.deepEqual(durable('ending-b-renewal', 'ending-b-rx'), before,
+      'stale version leaves state and event unchanged');
+    const staleHtml = await fetchHtml(`${base}/handoff`, {
+      method: 'POST',
+      headers: { Cookie: pharmacy.cookieHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `case=${ref}&version=0`,
+    });
+    assert.equal(staleHtml.res.status, 409);
+    assert.ok(staleHtml.text.includes('This renewal has changed. Refresh your queue'),
+      'HTML stale outcome gives visible recoverable guidance');
+    assert.deepEqual(durable('ending-b-renewal', 'ending-b-rx'), before,
+      'HTML stale version also leaves state and event unchanged');
+    const ineligible = await fetch(`${base}/handoff`, {
+      method: 'POST', headers: { Cookie: pharmacy.cookieHeader, 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ case: caseRefFor('ending-a-renewal'), version: 1 }),
+    });
+    assert.equal(ineligible.status, 422);
+    assert.equal((await ineligible.json()).error, 'ineligible-renewal');
+    assert.deepEqual(durable('ending-a-renewal', 'ending-a-rx'), ineligibleBefore,
+      'JSON ineligible renewal leaves its own renewal, prescription, and events unchanged');
+    const ineligibleHtml = await fetchHtml(`${base}/handoff`, {
+      method: 'POST',
+      headers: { Cookie: pharmacy.cookieHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `case=${caseRefFor('ending-a-renewal')}&version=1`,
+    });
+    assert.equal(ineligibleHtml.res.status, 422);
+    assert.ok(ineligibleHtml.text.includes('This renewal cannot be handed off in its current state'),
+      'HTML ineligible outcome gives visible recoverable guidance');
+    assert.deepEqual(durable('ending-a-renewal', 'ending-a-rx'), ineligibleBefore,
+      'HTML ineligible renewal leaves its own renewal, prescription, and events unchanged');
+
+    // Submit the rendered native HTML form using precisely its opaque ref
+    // and visible version; the redirect retains the same opaque reference.
+    const htmlSuccess = await fetch(`${base}/handoff`, {
+      method: 'POST', redirect: 'manual',
+      headers: { ...HTML, Cookie: pharmacy.cookieHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `case=${encodeURIComponent(ref)}&version=1`,
+    });
+    assert.equal(htmlSuccess.status, 303, 'HTML form handoff redirects after commit');
+    assert.equal(htmlSuccess.headers.get('location'), `/cases?case=${ref}`, 'redirect preserves exact opaque case reference');
+
+    const committed = durable('ending-b-renewal', 'ending-b-rx');
+    assert.equal(committed.renewal.status, STATUS_LABELS.AWAITING_PRESCRIBER);
+    assert.equal(committed.renewal.next_actor, 'prescriber', 'next_actor stores the existing prescriber role');
+    assert.equal(committed.renewal.prescriber_id, before.renewal.prescriber_id, 'separate prescriber assignment is retained');
+    assert.equal(committed.renewal.version, before.renewal.version + 1);
+    assert.equal(committed.renewal.decided_at, before.renewal.decided_at);
+    assert.equal(committed.renewal.granted_refills, before.renewal.granted_refills);
+    assert.deepEqual(committed.prescription, before.prescription,
+      'successful handoff leaves the complete prescription row, including clinical fields, unchanged');
+    assert.equal(committed.events.length, 1, 'exactly one canonical handoff event');
+    assert.equal(committed.events[0].actor_role, 'pharmacy');
+    assert.equal(committed.events[0].actor_id, 'pharmacy-cedar');
+    assert.equal(committed.events[0].occurred_at, committed.renewal.handoff_at);
+
+    // JSON replay returns the first saved outcome and makes no additional
+    // writes; it also covers the JSON route contract independently.
+    const replay = await fetch(`${base}/handoff`, {
+      method: 'POST', headers: { Cookie: pharmacy.cookieHeader, 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ case: ref, version: 1 }),
+    });
+    assert.equal(replay.status, 200);
+    const replayBody = await replay.json();
+    assert.equal(replayBody.case_ref, ref);
+    assert.equal(replayBody.code, 'already-handed-off');
+    assert.deepEqual(replayBody.renewal, {
+      id: 'ending-b-renewal', prescription_id: 'ending-b-rx', patient_id: 'ending-b-patient',
+      pharmacy_id: 'pharmacy-cedar', prescriber_id: 'ending-b-prescriber',
+      status: STATUS_LABELS.AWAITING_PRESCRIBER, next_actor: 'prescriber',
+      submitted_at: before.renewal.submitted_at, handoff_at: committed.renewal.handoff_at,
+      decided_at: null, granted_refills: null, request_idempotency_key: null, version: 2,
+    });
+    assert.deepEqual(durable('ending-b-renewal', 'ending-b-rx'), committed,
+      'authorized replay preserves first event and outcome');
+
+    // Refresh both existing assignment-authorized views: same durable
+    // renewal, assigned prescriber still sees it, pharmacy sees next actor.
+    const pharmacyView = await fetch(`${base}/cases?case=${ref}`, { headers: { Cookie: pharmacy.cookieHeader, Connection: 'close' } });
+    const prescriberView = await fetch(`${base}/cases?case=${ref}`, { headers: { Cookie: prescriber.cookieHeader, Connection: 'close' } });
+    assert.equal(pharmacyView.status, 200);
+    assert.equal(prescriberView.status, 200);
+    const pharmacyCase = (await pharmacyView.json()).case;
+    const prescriberCase = (await prescriberView.json()).case;
+    assert.deepEqual(pharmacyCase, prescriberCase, 'both authorized roles read the same case after refresh');
+    assert.equal(pharmacyCase.status, STATUS_LABELS.AWAITING_PRESCRIBER);
+    assert.equal(pharmacyCase.next_actor, 'prescriber');
+    assert.equal(pharmacyCase.handoff_pharmacist_name, 'Cedar Crossing Pharmacy');
+    assert.equal(pharmacyCase.handoff_at, committed.renewal.handoff_at);
+    const prescriberQueue = await fetch(`${base}/cases`, { headers: { Cookie: prescriber.cookieHeader, Connection: 'close' } });
+    assert.ok((await prescriberQueue.json()).cases.some((item) => item.id === 'ending-b-renewal'),
+      'assigned prescriber continues to see handed-off renewal in their queue');
+
+    // JSON success is independently exercised against the other synthetic
+    // renewal after making its existing fixture eligible in this disposable DB.
+    env.db.prepare(`UPDATE renewals SET status = ?, next_actor = 'pharmacy', handoff_at = NULL,
+      decided_at = NULL, granted_refills = NULL, version = 1 WHERE id = 'ending-a-renewal'`)
+      .run(STATUS_LABELS.SENT_TO_PHARMACY);
+    const jsonSuccess = await fetch(`${base}/handoff`, {
+      method: 'POST', headers: { Cookie: pharmacy.cookieHeader, 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ case: caseRefFor('ending-a-renewal'), version: 1 }),
+    });
+    assert.equal(jsonSuccess.status, 200);
+    const jsonBody = await jsonSuccess.json();
+    assert.equal(jsonBody.case_ref, caseRefFor('ending-a-renewal'));
+    assert.equal(jsonBody.code, 'handed-off');
+    assert.equal(jsonBody.renewal.next_actor, 'prescriber');
+    assert.equal(jsonBody.handoff.actor_role, 'pharmacy');
+  } finally {
+    await app?.close();
+    env.db.close();
+    rmSync(env.dir, { recursive: true, force: true });
+  }
+});
+
 // Parse the patient prescriptions page table into rows of cell objects
 // ({ text, href }) — the same shape queueRows() returns for the role queue,
 // so the estate heuristics apply to the new page unchanged. The Action cell
