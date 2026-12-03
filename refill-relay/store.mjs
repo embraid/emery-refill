@@ -832,6 +832,137 @@ export function getRoleCase(dbPath, renewalId, identity) {
   }
 }
 
+const HANDOFF_LOCK_MAX_ATTEMPTS = 10;
+const HANDOFF_LOCK_RETRY_DELAY_MS = 5;
+
+function rollbackQuietly(db) {
+  try { db.exec('ROLLBACK'); } catch { /* preserve the original result/error */ }
+}
+
+function parseExpectedVersion(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1 ? value : null;
+  }
+  // Native form values arrive as canonical decimal strings. Do not coerce
+  // booleans, arrays, whitespace, fractions, or other arbitrary values.
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) {
+    const version = Number(value);
+    return Number.isSafeInteger(version) ? version : null;
+  }
+  return null;
+}
+
+function savedHandoff(db, renewal) {
+  const event = db.prepare(
+    `SELECT actor_role, actor_id, occurred_at FROM renewal_events
+      WHERE renewal_id = ? AND event_type = ?`
+  ).get(renewal.id, EVENT_TYPES.HANDOFF);
+  if (!event) return null;
+  return {
+    ok: true,
+    code: 'already-handed-off',
+    renewal: renewalView(renewal),
+    handoff: { actor_role: event.actor_role, actor_id: event.actor_id, occurred_at: event.occurred_at },
+  };
+}
+
+/**
+ * Atomically hand an eligible renewal to its assigned prescriber.
+ * Identity and pharmacy assignment are checked by the store, then the
+ * renewal is re-read after BEGIN IMMEDIATE before eligibility/version checks.
+ */
+export function handoffRenewal(dbPath, identity, renewalId, expectedVersion) {
+  if (!identity || identity.role !== 'pharmacy' || !identity.id) {
+    return { ok: false, code: 'not-authorized' };
+  }
+  const parsedVersion = parseExpectedVersion(expectedVersion);
+  if (parsedVersion === null) {
+    return { ok: false, code: 'stale-renewal', recoverable: true };
+  }
+  const id = renewalId === undefined || renewalId === null ? '' : String(renewalId);
+  const actorId = String(identity.id);
+  const db = open(dbPath);
+  let locked = false;
+  try {
+    for (let attempt = 1; attempt <= HANDOFF_LOCK_MAX_ATTEMPTS; attempt += 1) {
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        locked = true;
+        break;
+      } catch (err) {
+        if (!/database is locked|SQLITE_BUSY/i.test(String(err?.message ?? ''))) throw err;
+        if (attempt === HANDOFF_LOCK_MAX_ATTEMPTS) {
+          return { ok: false, code: 'handoff-save-failed', recoverable: true };
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, HANDOFF_LOCK_RETRY_DELAY_MS);
+      }
+    }
+
+    // Re-read only after the write lock is owned; competing committed state
+    // therefore drives replay/eligibility decisions, never a stale preflight.
+    const renewal = db.prepare('SELECT * FROM renewals WHERE id = ?').get(id);
+    if (!renewal || renewal.pharmacy_id !== actorId) {
+      rollbackQuietly(db);
+      locked = false;
+      return { ok: false, code: 'not-authorized' };
+    }
+
+    if (renewal.status === STATUS_LABELS.AWAITING_PRESCRIBER) {
+      const result = savedHandoff(db, renewal);
+      rollbackQuietly(db);
+      locked = false;
+      return result ?? { ok: false, code: 'ineligible-renewal' };
+    }
+    if (renewal.status !== STATUS_LABELS.SENT_TO_PHARMACY || !renewal.prescriber_id) {
+      rollbackQuietly(db);
+      locked = false;
+      return { ok: false, code: 'ineligible-renewal' };
+    }
+    if (parsedVersion !== Number(renewal.version)) {
+      rollbackQuietly(db);
+      locked = false;
+      return { ok: false, code: 'stale-renewal', recoverable: true };
+    }
+
+    const handoffAt = new Date().toISOString();
+    try {
+      db.prepare(
+        `UPDATE renewals
+            SET status = ?, next_actor = 'prescriber', handoff_at = ?, version = version + 1
+          WHERE id = ?`
+      ).run(STATUS_LABELS.AWAITING_PRESCRIBER, handoffAt, id);
+      db.prepare(
+        `INSERT INTO renewal_events (renewal_id, event_type, actor_role, actor_id, occurred_at, payload)
+         VALUES (?, ?, 'pharmacy', ?, ?, NULL)`
+      ).run(id, EVENT_TYPES.HANDOFF, actorId, handoffAt);
+      const savedRenewal = renewalView({
+        ...renewal,
+        status: STATUS_LABELS.AWAITING_PRESCRIBER,
+        next_actor: 'prescriber',
+        handoff_at: handoffAt,
+        version: Number(renewal.version) + 1,
+      });
+      db.exec('COMMIT');
+      locked = false;
+      return {
+        ok: true,
+        code: 'handed-off',
+        renewal: savedRenewal,
+        handoff: { actor_role: 'pharmacy', actor_id: actorId, occurred_at: handoffAt },
+      };
+    } catch (err) {
+      rollbackQuietly(db);
+      locked = false;
+      return { ok: false, code: 'handoff-save-failed', recoverable: true };
+    }
+  } catch {
+    if (locked) rollbackQuietly(db);
+    return { ok: false, code: 'handoff-save-failed', recoverable: true };
+  } finally {
+    db.close();
+  }
+}
+
 
 export const caseRefFor = (renewalId) =>
   createHash('sha256').update(`rfrl-case-ref-v1:${renewalId}`).digest('hex').slice(0, 32);
