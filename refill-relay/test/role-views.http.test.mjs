@@ -9,6 +9,7 @@ import {
   initDatabase,
   seedSyntheticFixtures,
   seedSyntheticAccounts,
+  caseRefFor,
 } from '../store.mjs';
 import { startServer } from '../server.mjs';
 
@@ -210,7 +211,7 @@ function makeEnv(tag) {
 function savedCases(db) {
   return db
     .prepare(
-      `SELECT r.id, r.status, r.next_actor, rx.refills_remaining,
+      `SELECT r.id, r.status, r.next_actor, r.version, rx.refills_remaining,
               p.display_name AS patient_name,
               ph.display_name AS pharmacy_name,
               pr.display_name AS prescriber_name
@@ -262,7 +263,7 @@ for (const setup of ROLE_SETUP) {
       for (let i = 0; i < rows.length; i += 1) {
         const row = rows[i];
         const rec = mySaved[i];
-        assert.equal(row.length, 5, `${setup.role} queue row has the five columns`);
+        assert.equal(row.length, setup.role === 'pharmacy' ? 6 : 5, `${setup.role} queue row has the expected columns`);
         // Column 1: the patient name is the stable, labeled queue link.
         assert.equal(row[0].text, rec.patient_name, `${setup.role} queue row ${i}: patient name`);
         assert.match(row[0].href, /^\/cases\?case=[0-9a-f]{32}$/,
@@ -273,6 +274,17 @@ for (const setup of ROLE_SETUP) {
         assert.equal(row[3].text, rec.status, `${setup.role} queue row ${i}: displayed status matches the saved fixture`);
         assert.equal(row[4].text, NEXT_ACTOR_TEXT[rec.next_actor],
           `${setup.role} queue row ${i}: displayed next actor matches the saved fixture`);
+        if (setup.role === 'pharmacy') {
+          const eligible = rec.status === STATUS_LABELS.SENT_TO_PHARMACY;
+          if (eligible) {
+            assert.match(queue.text, new RegExp(`<input type=\"hidden\" name=\"version\" value=\"${rec.version}\">`),
+              'eligible pharmacy form carries the authoritative displayed version');
+            assert.match(queue.text, /<button type=\"submit\">Hand off to prescriber<\/button>/,
+              'eligible pharmacy case offers the native handoff form');
+          } else {
+            assert.equal(row[5].text, '—', 'ineligible pharmacy case has no handoff action');
+          }
+        }
       }
 
       // --- follow the first queue link (the copied-link target) ----------
@@ -937,6 +949,38 @@ test('HTML: no rendered page for any role/state contains pickup-ready text (sour
       assertNoPickupReadyHtml(page.text, `rendered page ${label}`);
     }
     assert.ok(pages.length >= 8, 'the scan covered the sign-in, queue, and detail pages for every role');
+  } finally {
+    await app?.close();
+    env.db.close();
+    rmSync(env.dir, { recursive: true, force: true });
+  }
+});
+
+test('authorized detail renders the saved handoff pharmacist and time from the canonical event', async () => {
+  const env = makeEnv('handoff-attribution');
+  let app;
+  try {
+    env.db.prepare(
+      `UPDATE renewals SET status = ?, next_actor = 'prescriber', handoff_at = ?, version = 2
+        WHERE id = 'ending-b-renewal'`
+    ).run(STATUS_LABELS.AWAITING_PRESCRIBER, '2026-11-21T08:30:00Z');
+    env.db.prepare(
+      `INSERT INTO renewal_events (renewal_id, event_type, actor_role, actor_id, occurred_at)
+       VALUES ('ending-b-renewal', 'handoff', 'pharmacy', 'pharmacy-cedar', '2026-11-21T08:30:00Z')`
+    ).run();
+    app = await startServer({ dbPath: env.dbPath, host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${app.port}`;
+    const caseUrl = `${base}/cases?case=${caseRefFor('ending-b-renewal')}`;
+    for (const [username, password] of [
+      ['pharmacy.cedar', 'pharmacy-cedar-2026'],
+      ['dr.priya.raman', 'prescriber-priya-2026'],
+    ]) {
+      const signedIn = await formSignIn(base, username, password);
+      const detail = await fetchHtml(caseUrl, { headers: { Cookie: signedIn.cookieHeader } });
+      assert.equal(detail.res.status, 200, `${username}: authorized detail is available after handoff`);
+      assert.equal(definitionValue(detail.text, 'Handed off by'), 'Cedar Crossing Pharmacy');
+      assert.equal(definitionValue(detail.text, 'Handoff at'), '2026-11-21T08:30:00Z');
+    }
   } finally {
     await app?.close();
     env.db.close();

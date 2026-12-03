@@ -186,13 +186,22 @@ export function renderRoleQueuePage({ role, identity, cases = [] }) {
     .map((c) => {
       const status = statusText(c.status);
       const nextActor = nextActorText(c.next_actor);
+      const handoffAction = role === 'pharmacy'
+        ? `<td>${c.status === STATUS_LABELS.SENT_TO_PHARMACY && c.prescriber_id
+          ? `<form method="post" action="/handoff" aria-label="Hand off renewal for ${esc(c.patient_name)}">
+              <input type="hidden" name="case" value="${esc(stableCaseRef(c.id))}">
+              <input type="hidden" name="version" value="${esc(c.version)}">
+              <button type="submit">Hand off to prescriber</button>
+            </form>`
+          : '—'}</td>`
+        : '';
       return `
       <tr>
         <td><a href="${esc(caseRefQuery(c.id))}">${esc(c.patient_name)}</a></td>
         <td>${esc(c.pharmacy_name)}</td>
         <td>${esc(c.prescriber_name)}</td>
         <td>${esc(status)}</td>
-        <td>${esc(nextActor)}</td>
+        <td>${esc(nextActor)}</td>${handoffAction}
       </tr>`;
     })
     .join('');
@@ -201,7 +210,7 @@ export function renderRoleQueuePage({ role, identity, cases = [] }) {
     : `<table>
   <caption class="visually-hidden">Saved renewal cases for the signed-in ${esc(ROLE_DISPLAY[role] ?? role)}: patient, pharmacy, prescriber, saved status, and saved next actor</caption>
   <thead>
-    <tr><th scope="col">Patient</th><th scope="col">Pharmacy</th><th scope="col">Prescriber</th><th scope="col">Status</th><th scope="col">Next actor</th></tr>
+    <tr><th scope="col">Patient</th><th scope="col">Pharmacy</th><th scope="col">Prescriber</th><th scope="col">Status</th><th scope="col">Next actor</th>${role === 'pharmacy' ? '<th scope="col">Action</th>' : ''}</tr>
   </thead>
   <tbody>${rows}
   </tbody>
@@ -244,6 +253,7 @@ ${detailField('Status', esc(status))}
 ${detailField('Next actor', esc(nextActor))}
 ${detailField('Submitted at', esc(timestampText(c.submitted_at)))}
 ${detailField('Handoff at', esc(timestampText(c.handoff_at)))}
+${detailField('Handed off by', esc(c.handoff_pharmacist_name ?? 'Not recorded'))}
 ${detailField('Decided at', esc(timestampText(c.decided_at)))}
 ${detailField('Granted refills', c.granted_refills === null || c.granted_refills === undefined ? 'Not decided' : String(c.granted_refills))}
 </dl>`;

@@ -744,11 +744,16 @@ const ROLE_OWNERSHIP_COLUMN = Object.freeze({
 const CASE_SELECT_SQL = `
   SELECT r.*, p.display_name AS patient_name,
          ph.display_name AS pharmacy_name,
-         pr.display_name AS prescriber_name
+         pr.display_name AS prescriber_name,
+         handoff_actor.display_name AS handoff_pharmacist_name
     FROM renewals r
     JOIN identities p  ON p.id  = r.patient_id
     JOIN identities ph ON ph.id = r.pharmacy_id
-    JOIN identities pr ON pr.id = r.prescriber_id`;
+    JOIN identities pr ON pr.id = r.prescriber_id
+    LEFT JOIN renewal_events handoff
+      ON handoff.renewal_id = r.id AND handoff.event_type = 'handoff'
+    LEFT JOIN identities handoff_actor
+      ON handoff_actor.id = handoff.actor_id AND handoff.actor_role = 'pharmacy'`;
 
 function normalizeCaseRow(row) {
   return {
@@ -761,6 +766,8 @@ function normalizeCaseRow(row) {
     next_actor: row.next_actor ?? null,
     submitted_at: row.submitted_at ?? null,
     handoff_at: row.handoff_at ?? null,
+    handoff_pharmacist_name: row.handoff_pharmacist_name ?? null,
+    version: Number(row.version),
     decided_at: row.decided_at ?? null,
     granted_refills: row.granted_refills ?? null,
     patient_name: row.patient_name,
